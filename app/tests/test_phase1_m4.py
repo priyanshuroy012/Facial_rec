@@ -153,3 +153,41 @@ def test_batch_importer_skips_duplicates_and_reports_errors(env_setup):
 
     ok, _, _ = logger.verify_chain()
     assert ok is True
+
+import zlib
+import struct
+
+
+def _make_png_decompression_bomb(width: int = 6000, height: int = 6000) -> bytes:
+    """Builds a valid PNG header + zlib-compressed IDAT exceeding MAX_IMAGE_PIXELS."""
+    def chunk(chunk_type: bytes, data: bytes) -> bytes:
+        crc = zlib.crc32(chunk_type + data) & 0xFFFFFFFF
+        return struct.pack(">I", len(data)) + chunk_type + data + struct.pack(">I", crc)
+
+    signature = b"\x89PNG\r\n\x1a\n"
+    # 8-bit RGB (color type 2)
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+
+    # Each scanline has 1 filter byte + width * 3 RGB bytes; all-zero rows compress tightly.
+    raw_scanlines = (b"\x00" + b"\x00" * (width * 3)) * height
+    idat = zlib.compress(raw_scanlines, level=9)
+
+    return signature + chunk(b"IHDR", ihdr) + chunk(b"IDAT", idat) + chunk(b"IEND", b"")
+
+
+def test_vault_rejects_decompression_bomb(env_setup, monkeypatch):
+    _, logger, vault = env_setup
+    case_id = str(uuid.uuid4())
+    person_id = str(uuid.uuid4())
+
+    bomb_bytes = _make_png_decompression_bomb(width=6000, height=6000)  # 36 MP > 25 MP cap
+    assert len(bomb_bytes) < 10 * 1024 * 1024
+
+    # Keep the test fast by lowering Pillow's limit for the test scope while matching vault's guard.
+    monkeypatch.setattr(Image, "MAX_IMAGE_PIXELS", 25_000_000)
+
+    with pytest.raises(VaultSecurityError, match="exceed safety limit|Decompression bomb"):
+        vault.ingest_image(bomb_bytes, case_id, person_id, actor_id="op_1")
+
+    ok, _, _ = logger.verify_chain()
+    assert ok is True
